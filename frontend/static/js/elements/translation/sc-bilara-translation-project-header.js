@@ -244,37 +244,39 @@ export class SCBilaraTranslationProjectHeader extends LitElement {
           </div>
 
           <nav class="project-header__nav">
-              <ul class="project-header__nav-list">
+              <ul class="project-header__nav-list"
+                  x-data="{
+                      activeDetailPanel: 'none',
+                      init() {
+                          const stored = localStorage.getItem('bilara:translation:search-panel-visible');
+                          const initialSearch = stored === null ? window.innerWidth >= 1280 : stored === 'true';
+                          this.activeDetailPanel = initialSearch ? 'search' : 'none';
+                          window.dispatchEvent(new CustomEvent('request-detail-panel-state'));
+                      }
+                  }"
+                  @detail-panel-state.window="activeDetailPanel = ($event.detail && $event.detail.panel) || 'none'">
                    <li class="project-header__nav-item">
                       <sl-button size="small" data-related-btn :disabled="relatedProjectsLocked()"
                           @click="if (!relatedProjectsLocked()) $dispatch('toggle-detail-panel', {panel: 'related'});">
                           <i class="bi bi-collection" style="margin-right: 6px;"></i>Related
                       </sl-button>
                   </li>
+                  <li class="project-header__nav-item project-header__preview-toggle">
+                      <sl-button size="small"
+                           @click="$dispatch('toggle-reading-preview')"
+                           :aria-pressed="activeDetailPanel === 'preview'"
+                           :title="activeDetailPanel === 'preview' ? 'Hide reading preview' : 'Show reading preview'">
+                           <i class="bi" :class="activeDetailPanel === 'preview' ? 'bi-book-fill' : 'bi-book'" style="margin-right: 6px;"></i>
+                           <span x-text="activeDetailPanel === 'preview' ? 'Hide Preview' : 'Preview'"></span>
+                      </sl-button>
+                  </li>
                       <li class="project-header__nav-item project-header__search-toggle">
                           <sl-button size="small"
                                @click="$dispatch('toggle-search-panel')"
-                               x-data="{
-                                   searchPanelPreferenceKey: 'bilara:translation:search-panel-visible',
-                                   panelVisible: false,
-                                   init() {
-                                       this.panelVisible = this.getStoredSearchPanelVisible();
-                                   },
-                                   getStoredSearchPanelVisible() {
-                                       const stored = localStorage.getItem(this.searchPanelPreferenceKey);
-                                       return stored === null ? window.innerWidth >= 1280 : stored === 'true';
-                                   },
-                                   togglePanelVisible() {
-                                       this.panelVisible = !this.panelVisible;
-                                       localStorage.setItem(this.searchPanelPreferenceKey, String(this.panelVisible));
-                                   }
-                               }"
-                               @toggle-search-panel.window="togglePanelVisible()"
-                               @show-search-panel.window="panelVisible = true"
-                               @resize.window="if(localStorage.getItem(searchPanelPreferenceKey) === null && window.innerWidth >= 1280) panelVisible = true"
-                               :title="panelVisible ? 'Hide search' : 'Show search'">
-                           <i class="bi" :class="panelVisible ? 'bi-layout-sidebar-reverse' : 'bi-layout-sidebar'" style="margin-right: 6px;"></i>
-                          <span x-text="panelVisible ? 'Hide Search' : 'Show Search'"></span>
+                               :aria-pressed="activeDetailPanel === 'search'"
+                               :title="activeDetailPanel === 'search' ? 'Hide search' : 'Show search'">
+                           <i class="bi" :class="activeDetailPanel === 'search' ? 'bi-layout-sidebar-reverse' : 'bi-layout-sidebar'" style="margin-right: 6px;"></i>
+                          <span x-text="activeDetailPanel === 'search' ? 'Hide Search' : 'Show Search'"></span>
                       </sl-button>
                   </li>
               </ul>

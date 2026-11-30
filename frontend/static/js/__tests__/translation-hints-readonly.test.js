@@ -27,6 +27,7 @@ function createScope() {
         translation: { canEdit: true, muid: 'translation-en-test', isSource: false },
         canEditSegment,
         canEditStructureSegment: jest.fn(() => true),
+        setActiveSegmentUid: jest.fn(),
         uid: 'dn1:1.1', muid: 'translation-en-test', sourceMuid: 'root-pli-test', sourceValue: 'source',
         getValue: () => 'text', getHints: jest.fn(async () => [{ uid: 'hint', translation_hints: 'hint' }]),
         hints: [], visibleHints: [], showHints: false, hintClicked: false, originalValue: '',

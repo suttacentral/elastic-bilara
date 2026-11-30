@@ -18,6 +18,7 @@
     <script src="./static/js/utils.js"></script>
     <script src="./static/js/segment-permissions.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/dompurify@3.4.12/dist/purify.min.js"></script>
+    <script src="./static/js/reading-preview.js"></script>
     <script src="./static/js/translation.js"></script>
     <script src="./static/js/search.js"></script>
     <script src="./static/js/pullRequest.js"></script>
@@ -77,7 +78,8 @@
         x-data="{...fetchTranslation(), active: null, params: new URLSearchParams(window.location.search)}"
         x-cloak
         x-show="isActive"
-        @toggle-detail-panel.window="active === $event.detail.panel ? active = null : active = $event.detail.panel">
+        @toggle-detail-panel.window="active === $event.detail.panel ? active = null : active = $event.detail.panel"
+        @search-segment-saved.window="applySearchSegmentSave($event.detail)">
 
         <sl-dialog label="Affected Files" class="dialog-affected-files">
             <div class="affected-files-dialog">
@@ -139,17 +141,32 @@
             x-data="{
                 searchPanelPreferenceKey: 'bilara:translation:search-panel-visible',
                 structureEditingPreferenceKey: 'bilara:translation:structure-editing-enabled',
-                searchPanelVisible: false,
+                activeDetailPanel: 'none',
                 structureEditingEnabled: false,
                 htmlPreviewEnabled: false,
                 searchPanelWidth: 280,
+                readingPreviewWidth: 460,
                 isPanelDragging: false,
                 panelStartX: 0,
                 panelStartWidth: 280,
                 minPanelWidth: 200,
                 maxPanelWidth: 500,
+                minPreviewWidth: 320,
+                maxPreviewWidth: 760,
+                get searchPanelVisible() {
+                    return this.activeDetailPanel === 'search';
+                },
+                get readingPreviewVisible() {
+                    return this.activeDetailPanel === 'preview';
+                },
+                get detailPanelVisible() {
+                    return this.activeDetailPanel !== 'none';
+                },
+                get activePanelWidth() {
+                    return this.readingPreviewVisible ? this.readingPreviewWidth : this.searchPanelWidth;
+                },
                 init() {
-                    this.searchPanelVisible = this.getStoredSearchPanelVisible();
+                    this.setActiveDetailPanel(this.getStoredSearchPanelVisible() ? 'search' : 'none');
                     this.structureEditingEnabled = this.getStoredStructureEditingEnabled();
                     this.htmlPreviewEnabled = getStoredHtmlPreviewEnabled();
                 },
@@ -160,9 +177,34 @@
                 getStoredStructureEditingEnabled() {
                     return localStorage.getItem(this.structureEditingPreferenceKey) === 'true';
                 },
+                broadcastDetailPanelState() {
+                    window.dispatchEvent(new CustomEvent('detail-panel-state', { detail: { panel: this.activeDetailPanel } }));
+                },
+                setActiveDetailPanel(panel) {
+                    this.activeDetailPanel = panel === 'search' || panel === 'preview' ? panel : 'none';
+                    this.broadcastDetailPanelState();
+                },
                 toggleSearchPanel() {
-                    this.searchPanelVisible = !this.searchPanelVisible;
+                    const next = this.searchPanelVisible ? 'none' : 'search';
+                    this.setActiveDetailPanel(next);
                     localStorage.setItem(this.searchPanelPreferenceKey, String(this.searchPanelVisible));
+                },
+                toggleReadingPreview(force) {
+                    const shouldOpen = typeof force === 'boolean' ? force : !this.readingPreviewVisible;
+                    this.setActiveDetailPanel(shouldOpen ? 'preview' : 'none');
+                },
+                locateSegmentFromPreview(event, locate) {
+                    if (event.defaultPrevented || event.target.closest('a[href]')) return;
+                    if (event.type === 'click' && window.getSelection()?.toString()) return;
+                    const uid = event.target.closest('.reading-seg[data-uid]')?.dataset.uid;
+                    if (!uid) return;
+                    if (event.type === 'keydown') event.preventDefault();
+                    if (isReadingPreviewOverlayLayout()) {
+                        this.toggleReadingPreview(false);
+                        this.$nextTick(() => locate(uid));
+                        return;
+                    }
+                    locate(uid);
                 },
                 setStructureEditingEnabled(enabled) {
                     this.structureEditingEnabled = !!enabled;
@@ -173,12 +215,17 @@
                     setStoredHtmlPreviewEnabled(this.htmlPreviewEnabled);
                 },
                 showSearchPanelTemporarily() {
-                    this.searchPanelVisible = true;
+                    this.setActiveDetailPanel('search');
+                },
+                handleWindowResize() {
+                    if (localStorage.getItem(this.searchPanelPreferenceKey) === null && window.innerWidth >= 1280 && this.activeDetailPanel === 'none') {
+                        this.setActiveDetailPanel('search');
+                    }
                 },
                 startPanelResize(event) {
                     this.isPanelDragging = true;
                     this.panelStartX = event.clientX;
-                    this.panelStartWidth = this.searchPanelWidth;
+                    this.panelStartWidth = this.readingPreviewVisible ? this.readingPreviewWidth : this.searchPanelWidth;
                     document.body.style.cursor = 'col-resize';
                     document.body.style.userSelect = 'none';
                 },
@@ -186,8 +233,14 @@
                     if (!this.isPanelDragging) return;
                     const deltaX = this.panelStartX - event.clientX;
                     let newWidth = this.panelStartWidth + deltaX;
-                    newWidth = Math.max(this.minPanelWidth, Math.min(this.maxPanelWidth, newWidth));
-                    this.searchPanelWidth = newWidth;
+                    const minWidth = this.readingPreviewVisible ? this.minPreviewWidth : this.minPanelWidth;
+                    const maxWidth = this.readingPreviewVisible ? this.maxPreviewWidth : this.maxPanelWidth;
+                    newWidth = Math.max(minWidth, Math.min(maxWidth, newWidth));
+                    if (this.readingPreviewVisible) {
+                        this.readingPreviewWidth = newWidth;
+                    } else {
+                        this.searchPanelWidth = newWidth;
+                    }
                 },
                 stopPanelResize() {
                     this.isPanelDragging = false;
@@ -199,10 +252,12 @@
             @mousemove.window="onPanelResize($event)"
             @mouseup.window="stopPanelResize()"
             @toggle-search-panel.window="toggleSearchPanel()"
+            @toggle-reading-preview.window="toggleReadingPreview($event.detail?.visible)"
+            @request-detail-panel-state.window="broadcastDetailPanelState()"
             @show-html-source.window="setHtmlPreviewEnabled(false)"
             @settings-saved.window="if ($event.detail && 'structure_editing_enabled' in $event.detail) setStructureEditingEnabled($event.detail.structure_editing_enabled)"
             @show-search-panel.window="showSearchPanelTemporarily()"
-            @resize.window="if(localStorage.getItem(searchPanelPreferenceKey) === null && window.innerWidth >= 1280) searchPanelVisible = true">
+            @resize.window="handleWindowResize()">
             <div class="translation-grid-skeleton"
                 x-show="loading"
                 x-cloak
@@ -708,6 +763,14 @@
                                                 <template x-if="isAdmin && isActive && translation.isSource && translation.muid.startsWith('root-') && structureEditingEnabled">
                                                     <sc-bilara-translation-project-actions></sc-bilara-translation-project-actions>
                                                 </template>
+                                                <template x-if="shouldShowVerseCounter(translation, uid)">
+                                                    <span class="translation-cell__verse-counter"
+                                                        x-show="getVerseCounter(translation, uid)"
+                                                        x-text="getVerseCounter(translation, uid)?.label || ''"
+                                                        :title="getVerseCounter(translation, uid)?.detail || ''"
+                                                        aria-label="Verse meter count">
+                                                    </span>
+                                                </template>
                                             </div>
                                         </div>
 
@@ -777,6 +840,7 @@
                                                     }, 0);
                                                 "
                                                 x-on:focus="
+                                                    setActiveSegmentUid(uid);
                                                     if (!hintClicked) {
                                                         originalValue = getValue(translation, uid);
                                                     }
@@ -1022,7 +1086,7 @@
 
             <!-- Panel Resizer -->
             <div class="project-container__resizer"
-                x-show="searchPanelVisible"
+                x-show="detailPanelVisible"
                 x-transition:enter="search-resizer-transition-enter"
                 x-transition:enter-start="search-resizer-transition-enter-start"
                 x-transition:enter-end="search-resizer-transition-enter-end"
@@ -1034,16 +1098,96 @@
             </div>
 
             <div class="project-container__detail-panel"
-                x-show="searchPanelVisible"
+                x-show="detailPanelVisible"
                 x-transition:enter="search-panel-transition-enter"
                 x-transition:enter-start="search-panel-transition-enter-start"
                 x-transition:enter-end="search-panel-transition-enter-end"
                 x-transition:leave="search-panel-transition-leave"
                 x-transition:leave-start="search-panel-transition-leave-start"
                 x-transition:leave-end="search-panel-transition-leave-end"
-                :style="`--panel-width: ${searchPanelWidth}px; width: ${searchPanelWidth}px;`">
+                :class="{ 'project-container__detail-panel--reading': readingPreviewVisible }"
+                :style="`--panel-width: ${activePanelWidth}px; width: ${activePanelWidth}px;`">
+
+                <section class="project-container__detail-panel__reading reading-preview"
+                    x-show="readingPreviewVisible"
+                    x-init="$watch('readingPreviewVisible', active => setReadingPreviewActive(active))"
+                    x-cloak
+                    aria-label="Continuous reading preview">
+                    <div class="reading-preview__toolbar">
+                        <div class="reading-preview__mode-switch" role="group" aria-label="Reading preview mode">
+                            <button type="button"
+                                class="reading-preview__mode-btn"
+                                :class="{ 'reading-preview__mode-btn--active': readingPreviewMode === 'translation' }"
+                                :aria-pressed="readingPreviewMode === 'translation'"
+                                @click="setReadingPreviewMode('translation')">
+                                Translation
+                            </button>
+                            <button type="button"
+                                class="reading-preview__mode-btn"
+                                :class="{ 'reading-preview__mode-btn--active': readingPreviewMode === 'bilingual' }"
+                                :aria-pressed="readingPreviewMode === 'bilingual'"
+                                @click="setReadingPreviewMode('bilingual')">
+                                Bilingual
+                            </button>
+                        </div>
+
+                        <select class="reading-preview__target-select"
+                            x-show="getPreviewTargetOptions().length > 1"
+                            aria-label="Preview translation column"
+                            :value="resolveReadingPreviewTargetMuid()"
+                            @change="setReadingPreviewTargetMuid($event.target.value)">
+                            <template x-for="col in getPreviewTargetOptions()" :key="col.muid">
+                                <option :value="col.muid" x-text="col.muid" :selected="col.muid === resolveReadingPreviewTargetMuid()"></option>
+                            </template>
+                        </select>
+
+                        <div class="reading-preview__tools">
+                            <button type="button"
+                                class="reading-preview__tool-btn"
+                                :class="{ 'reading-preview__tool-btn--active': readingPreviewSyncScroll }"
+                                :aria-pressed="readingPreviewSyncScroll"
+                                title="Sync scroll with active editor row"
+                                aria-label="Sync scroll with active editor row"
+                                @click="toggleReadingPreviewSyncScroll()">
+                                <i class="bi bi-link-45deg" aria-hidden="true"></i>
+                            </button>
+                            <button type="button"
+                                class="reading-preview__tool-btn"
+                                title="Decrease font size"
+                                aria-label="Decrease font size"
+                                :disabled="readingPreviewFontScale <= 0.85"
+                                @click="adjustReadingPreviewFontScale(-0.1)">
+                                A-
+                            </button>
+                            <button type="button"
+                                class="reading-preview__tool-btn"
+                                title="Increase font size"
+                                aria-label="Increase font size"
+                                :disabled="readingPreviewFontScale >= 1.4"
+                                @click="adjustReadingPreviewFontScale(0.1)">
+                                A+
+                            </button>
+                            <button type="button"
+                                class="reading-preview__tool-btn reading-preview__close-btn"
+                                title="Close reading preview"
+                                aria-label="Close reading preview"
+                                @click="toggleReadingPreview(false)">
+                                <i class="bi bi-x-lg" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="reading-preview__content"
+                        x-ref="readingPreviewBody"
+                        x-init="setReadingPreviewContainer($el)"
+                        :style="`--reading-font-scale: ${readingPreviewFontScale};`"
+                        @click="locateSegmentFromPreview($event, uid => focusSegmentInGrid(uid))"
+                        @keydown.enter="locateSegmentFromPreview($event, uid => focusSegmentInGrid(uid))">
+                    </div>
+                </section>
 
                 <div class="project-container__detail-panel__search search active"
+                    x-show="searchPanelVisible"
                     x-data="{...search(), optionsExpanded: true}"
                     x-init="selectProject(sourceMuid); $watch('sourceMuid', source => selectProject(source))"
                     @double-click-search.window="await triggerSearch(null, { collapseOptions: $event.detail.collapseOptions })"

@@ -1,4 +1,6 @@
 const search = () => {
+    const pendingSaves = new Map();
+
     return {
         closed: true,
         projects: [],
@@ -74,7 +76,13 @@ const search = () => {
             }
             this.fields[project] = "";
         },
+        async _flushPendingSaves() {
+            if (pendingSaves.size === 0) return true;
+            const settled = await Promise.allSettled(Array.from(pendingSaves.values(), entry => entry.task));
+            return settled.every(item => item.status === 'fulfilled');
+        },
         async searchHandler(event = null) {
+            if (!await this._flushPendingSaves()) return;
             if (event !== null) {
                 this.currentPage = 0;
                 this.page = this.currentPage;
@@ -123,6 +131,7 @@ const search = () => {
             this.isNextPage = Object.keys(results).length !== 0;
         },
         async nextHandler() {
+            if (!await this._flushPendingSaves()) return;
             if (this.prefetchedData) {
                 this.results = this.prefetchedData.results;
                 this.resultPrefixes = this.prefetchedData.prefixes;
@@ -139,6 +148,7 @@ const search = () => {
             }
         },
         async previousHandler() {
+            if (!await this._flushPendingSaves()) return;
             if (this.currentPage > 0) {
                 this.page = --this.currentPage;
                 await this.searchHandler();
@@ -294,9 +304,9 @@ const search = () => {
         /** Called on Enter to save edited search result */
         async searchResultSave(uid, muid, currentValue) {
             const key = uid + '::' + muid;
-            const original = this.originalValues[key];
-            // Only save if actually modified
-            if (currentValue === original) return;
+            if (this.editLoads[key]) return;
+            const baseline = pendingSaves.has(key) ? pendingSaves.get(key).value : this.originalValues[key];
+            if (currentValue === baseline) return;
             await this._saveSegment(uid, muid, currentValue);
         },
         async _saveSegment(uid, muid, currentValue) {
@@ -304,37 +314,57 @@ const search = () => {
             const key = uid + '::' + muid;
             const prefix = this.getResultPrefix(uid, muid);
             const badgeId = `search-badge-${muid}-${uid}`;
+            const revision = this.editStructureRevisions[key];
+            const prev = pendingSaves.get(key)?.task;
+            const entry = { task: null, value: currentValue };
+            pendingSaves.set(key, entry);
 
-            try {
-                // Ensure badge element exists
-                const textarea = document.getElementById(`search-textarea-${muid}-${uid}`);
-                if (textarea) {
-                    let badge = document.getElementById(badgeId);
-                    if (!badge) {
-                        badge = document.createElement('sc-bilara-translation-edit-status');
-                        badge.id = badgeId;
-                        badge.className = 'search__results-status';
-                        textarea.parentElement.appendChild(badge);
+            const task = (async () => {
+                if (prev) await prev.catch(() => {});
+                try {
+                    // Ensure badge element exists
+                    const textarea = document.getElementById(`search-textarea-${muid}-${uid}`);
+                    if (textarea) {
+                        let badge = document.getElementById(badgeId);
+                        if (!badge) {
+                            badge = document.createElement('sc-bilara-translation-edit-status');
+                            badge.id = badgeId;
+                            badge.className = 'search__results-status';
+                            textarea.parentElement.appendChild(badge);
+                        }
                     }
-                }
 
-                const revision = this.editStructureRevisions[key];
-                if (!revision) throw new Error("Load the segment for editing before saving.");
-                displayBadge(badgeId, BadgeStatus.PENDING);
-                const response = await requestWithTokenRetry(`projects/${muid}/${prefix}/`, {
-                    credentials: "include",
-                    method: "PATCH",
-                    headers: { "Content-Type": "application/json", "X-Structure-Revision": revision },
-                    body: JSON.stringify({ [uid]: currentValue }),
-                });
-                const result = await response.json();
-                if (!response.ok) throw new Error(result.detail || "Save failed");
-                this.originalValues[key] = currentValue;
-                displayBadge(badgeId, BadgeStatus.COMMITTED);
-            } catch (error) {
-                displayBadge(badgeId, BadgeStatus.ERROR);
-                throw error;
-            }
+                    if (!revision) throw new Error("Load the segment for editing before saving.");
+                    displayBadge(badgeId, BadgeStatus.PENDING);
+                    const response = await requestWithTokenRetry(`projects/${muid}/${prefix}/`, {
+                        credentials: "include",
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json", "X-Structure-Revision": revision },
+                        body: JSON.stringify({ [uid]: currentValue }),
+                    });
+                    const result = await response.json();
+                    if (!response.ok) throw new Error(result.detail || "Save failed");
+                    this.originalValues[key] = currentValue;
+                    if (pendingSaves.get(key) === entry) {
+                        const latestValue = this.results[uid]?.[muid];
+                        const status = latestValue !== undefined && latestValue !== currentValue
+                            ? ''
+                            : BadgeStatus.COMMITTED;
+                        displayBadge(badgeId, status);
+                    }
+                    window.dispatchEvent(new CustomEvent('search-segment-saved', {
+                        detail: { muid, prefix, uid, value: currentValue, revision, materialized: result.materialized },
+                    }));
+                } catch (error) {
+                    displayBadge(badgeId, BadgeStatus.ERROR);
+                    throw error;
+                } finally {
+                    if (pendingSaves.get(key) === entry) pendingSaves.delete(key);
+                }
+            })();
+
+            entry.task = task;
+            return task;
         },
         /** Check if a segment contains the search term that would be replaced */
         hasReplaceTerm(muid, segment) {

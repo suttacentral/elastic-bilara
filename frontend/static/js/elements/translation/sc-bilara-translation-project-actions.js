@@ -24,8 +24,8 @@ export class ScBilaraTranslationProjectActions extends LitElement {
                   }
               })"
               x-show="isSource && isRoot && isAdmin && isActive && (!splitting && !merging)"
-              x-bind:disabled="splitting || merging || previewProcessing || relatedProjectsLocked() || relatedProjectLoads > 0"
-              x-bind:class="{'btn--disabled': splitting || merging || previewProcessing || relatedProjectsLocked() || relatedProjectLoads > 0}">
+              x-bind:disabled="splitting || merging || previewProcessing || relatedProjectsLocked() || loadingRelatedProjects.size > 0"
+              x-bind:class="{'btn--disabled': splitting || merging || previewProcessing || relatedProjectsLocked() || loadingRelatedProjects.size > 0}">
               <span x-text="caption"></span>
               <span class="btn__preview-loading" :class="{ 'btn__preview-loading--visible': previewProcessing }" aria-hidden="true">
                   <sl-spinner class="btn__preview-spinner"></sl-spinner>
@@ -39,8 +39,8 @@ export class ScBilaraTranslationProjectActions extends LitElement {
                   }
               })"
               x-show="isSource && isRoot && isAdmin && isActive && rowIndex !== Object.keys(translation.data).length - 1 && (!splitting && !merging)"
-              x-bind:disabled="merging || splitting || previewProcessing || relatedProjectsLocked() || relatedProjectLoads > 0"
-              x-bind:class="{'btn--disabled': merging || splitting || previewProcessing || relatedProjectsLocked() || relatedProjectLoads > 0}">
+              x-bind:disabled="merging || splitting || previewProcessing || relatedProjectsLocked() || loadingRelatedProjects.size > 0"
+              x-bind:class="{'btn--disabled': merging || splitting || previewProcessing || relatedProjectsLocked() || loadingRelatedProjects.size > 0}">
               <span x-text="caption"></span>
               <span class="btn__preview-loading" :class="{ 'btn__preview-loading--visible': previewProcessing }" aria-hidden="true">
                   <sl-spinner class="btn__preview-spinner"></sl-spinner>

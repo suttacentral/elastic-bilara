@@ -125,12 +125,11 @@ function ensureStatusBadge(textarea, muid, uid) {
 
 function displayBadge(badgeId, status) {
     const badge = document.getElementById(badgeId);
-    badge.status = status;
+    if (badge) badge.status = status;
 }
 
 function hideBadge(badgeId) {
-    const badge = document.getElementById(badgeId);
-    badge.status = "";
+    displayBadge(badgeId, "");
 }
 
 function addLoadingAttribute(elementId) {

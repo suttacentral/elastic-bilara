@@ -1,4 +1,7 @@
 const HTML_PREVIEW_PREFERENCE_KEY = 'bilara:translation:html-preview-enabled';
+const READING_PREVIEW_MODE_KEY = 'bilara:translation:reading-preview-mode';
+const READING_PREVIEW_SYNC_KEY = 'bilara:translation:reading-preview-sync-scroll';
+const READING_PREVIEW_FONT_SCALE_KEY = 'bilara:translation:reading-preview-font-scale';
 
 function setTranslationDocumentTitle(uid) {
     document.title = uid ? `Bilara - ${uid}` : 'Bilara';
@@ -34,8 +37,16 @@ function sanitizeBilaraHtml(value) {
     });
 }
 
+// Segment values are strings. Copy the map so edits cannot mutate the saved HTML.
+function copyHtmlProject(project) {
+    return project ? { ...project, data: { ...project.data } } : null;
+}
+
+class ColumnStructureConflict extends Error {}
+
 function fetchTranslation() {
     const REMARKS_PREFIX = "remarks:";
+    const saveQueues = new Map();
     return {
         translations: [],
         sourceMuid: '',
@@ -68,7 +79,8 @@ function fetchTranslation() {
         structureDraft: null,
         structureDraftError: "",
         structurePreviewLoading: false,
-        relatedProjectLoads: 0,
+        loadingRelatedProjects: new Set(),
+        pendingSaveCount: 0,
         columnOrderSaveErrorShown: false,
         relatedProjectsLocked() {
             return this.structurePreviewLoading || !!this.structureDraft;
@@ -80,6 +92,16 @@ function fetchTranslation() {
         mergee_uid: null,
         affectedFiles: [],
         affectedPrefix: '',
+        verseUidMap: {},
+        activeSegmentUid: '',
+        readingPreviewMode: 'translation',
+        readingPreviewTargetMuid: '',
+        readingPreviewSyncScroll: true,
+        readingPreviewFontScale: 1,
+        readingPreviewActive: false,
+        readingPreviewContainer: null,
+        _readingPreviewHtmlTimer: null,
+        _highlightRowTimer: null,
         isRemarkProject(key) {
             return key && key.startsWith(REMARKS_PREFIX);
         },
@@ -212,8 +234,211 @@ function fetchTranslation() {
                 .find(element => element.dataset.uid === uid);
             row?.scrollIntoView({ block: 'center', inline: 'nearest' });
         },
+        loadReadingPreviewPreferences() {
+            const storedMode = localStorage.getItem(READING_PREVIEW_MODE_KEY);
+            if (storedMode === 'translation' || storedMode === 'bilingual') {
+                this.readingPreviewMode = storedMode;
+            }
+            const storedSync = localStorage.getItem(READING_PREVIEW_SYNC_KEY);
+            if (storedSync !== null) {
+                this.readingPreviewSyncScroll = storedSync !== 'false';
+            }
+            const storedScale = Number(localStorage.getItem(READING_PREVIEW_FONT_SCALE_KEY));
+            if (Number.isFinite(storedScale) && storedScale >= 0.85 && storedScale <= 1.4) {
+                this.readingPreviewFontScale = Math.round(storedScale * 100) / 100;
+            }
+        },
+        setReadingPreviewContainer(container) {
+            this.readingPreviewContainer = container || null;
+            if (this.readingPreviewActive && this.readingPreviewContainer) {
+                this.renderReadingPreview(this.readingPreviewContainer);
+            }
+        },
+        setReadingPreviewActive(active) {
+            this.readingPreviewActive = !!active;
+            if (this.readingPreviewActive && this.readingPreviewContainer) {
+                this.renderReadingPreview(this.readingPreviewContainer);
+            }
+        },
+        refreshReadingPreviewIfActive() {
+            if (this.readingPreviewActive && this.readingPreviewContainer) {
+                this.renderReadingPreview(this.readingPreviewContainer);
+            }
+        },
+        setReadingPreviewMode(mode) {
+            if (mode !== 'translation' && mode !== 'bilingual') return;
+            this.readingPreviewMode = mode;
+            localStorage.setItem(READING_PREVIEW_MODE_KEY, mode);
+            this.refreshReadingPreviewIfActive();
+        },
+        toggleReadingPreviewSyncScroll() {
+            this.readingPreviewSyncScroll = !this.readingPreviewSyncScroll;
+            localStorage.setItem(READING_PREVIEW_SYNC_KEY, String(this.readingPreviewSyncScroll));
+        },
+        adjustReadingPreviewFontScale(delta) {
+            const next = Math.max(0.85, Math.min(1.4, Math.round((this.readingPreviewFontScale + delta) * 100) / 100));
+            if (next === this.readingPreviewFontScale) return;
+            this.readingPreviewFontScale = next;
+            localStorage.setItem(READING_PREVIEW_FONT_SCALE_KEY, String(next));
+        },
+        setReadingPreviewTargetMuid(muid) {
+            this.readingPreviewTargetMuid = muid || '';
+            this.refreshReadingPreviewIfActive();
+        },
+        getEffectiveHtmlData() {
+            if (this.htmlProjectName) {
+                const liveHtmlColumn = this.translations.find(t => t.muid === this.htmlProjectName);
+                if (liveHtmlColumn?.data) {
+                    return liveHtmlColumn.data;
+                }
+            }
+            return this.htmlProject?.data || null;
+        },
+        syncSavedHtmlProjectData(muid, data) {
+            if (!this.htmlProject) {
+                this.htmlProject = {
+                    canEdit: false,
+                    muid,
+                    prefix: this.prefix,
+                    data: {},
+                };
+            }
+            Object.assign(this.htmlProject.data, data);
+        },
+        refreshVerseSegments() {
+            const sourceTranslation = this.translations.find(t => t.isSource);
+            const uids = Object.keys(sourceTranslation?.data || {});
+            const verseSet = extractVerseUids(uids, this.getEffectiveHtmlData());
+            const nextMap = {};
+            for (const uid of verseSet) {
+                nextMap[uid] = true;
+            }
+            this.verseUidMap = nextMap;
+        },
+        isVerseSegment(uid) {
+            return !!this.verseUidMap[uid];
+        },
+        shouldShowVerseCounter(translation, uid) {
+            if (!this.isVerseSegment(uid) || !translation?.muid) return false;
+            return translation.muid.startsWith('translation-') || translation.muid.startsWith('root-');
+        },
+        getVerseCounter(translation, uid) {
+            if (!this.shouldShowVerseCounter(translation, uid)) {
+                return null;
+            }
+            return countVerseMetrics(this.getValue(translation, uid), translation.muid);
+        },
+        getPreviewTargetOptions() {
+            return this.translations.filter(t => t.muid && t.muid.startsWith('translation-'));
+        },
+        resolveReadingPreviewTargetMuid() {
+            const options = this.getPreviewTargetOptions();
+            if (options.length === 0) return '';
+            if (this.readingPreviewTargetMuid && options.some(t => t.muid === this.readingPreviewTargetMuid)) {
+                return this.readingPreviewTargetMuid;
+            }
+            if (this.muid && options.some(t => t.muid === this.muid)) {
+                return this.muid;
+            }
+            const editable = options.find(t => t.canEdit);
+            return (editable || options[0]).muid;
+        },
+        renderReadingPreview(container) {
+            if (!container) return;
+            const sourceTranslation = this.translations.find(t => t.isSource);
+            const uids = Object.keys(sourceTranslation?.data || {});
+            const targetMuid = this.resolveReadingPreviewTargetMuid();
+            if (targetMuid && this.readingPreviewTargetMuid !== targetMuid) {
+                this.readingPreviewTargetMuid = targetMuid;
+            }
+            const targetTranslation = targetMuid
+                ? this.translations.find(t => t.muid === targetMuid)
+                : null;
+            container.innerHTML = buildReadingPreviewHtml({
+                uids,
+                htmlData: this.getEffectiveHtmlData(),
+                targetData: targetTranslation?.data || null,
+                sourceData: sourceTranslation?.data || null,
+                mode: this.readingPreviewMode,
+                activeUid: this.activeSegmentUid,
+            });
+            if (this.activeSegmentUid) {
+                syncReadingPreviewActiveUid(container, this.activeSegmentUid, {
+                    scrollIntoView: this.readingPreviewSyncScroll,
+                });
+            }
+        },
+        notifyReadingPreviewSegmentChange(translation, uid) {
+            if (!translation?.muid) return;
+            if (translation.muid.startsWith('html-')) {
+                clearTimeout(this._readingPreviewHtmlTimer);
+                this._readingPreviewHtmlTimer = setTimeout(() => {
+                    this.refreshVerseSegments();
+                    this.refreshReadingPreviewIfActive();
+                }, 150);
+                return;
+            }
+            if (!this.readingPreviewActive || !this.readingPreviewContainer) return;
+            const targetMuid = this.resolveReadingPreviewTargetMuid();
+            if (!translation.isSource && translation.muid !== targetMuid) return;
+            const sourceTranslation = this.translations.find(t => t.isSource);
+            const targetTranslation = targetMuid
+                ? this.translations.find(t => t.muid === targetMuid)
+                : null;
+            const updated = updateReadingPreviewSegment(this.readingPreviewContainer, {
+                uid,
+                targetText: targetTranslation?.data?.[uid] || '',
+                sourceText: sourceTranslation?.data?.[uid] || '',
+                mode: this.readingPreviewMode,
+            });
+            if (!updated) {
+                this.renderReadingPreview(this.readingPreviewContainer);
+            }
+        },
+        setActiveSegmentUid(uid) {
+            if (!uid) return;
+            this.activeSegmentUid = uid;
+            if (this.readingPreviewActive && this.readingPreviewContainer) {
+                syncReadingPreviewActiveUid(this.readingPreviewContainer, uid, {
+                    scrollIntoView: this.readingPreviewSyncScroll,
+                });
+            }
+        },
+        focusSegmentInGrid(uid) {
+            if (!uid) return;
+            this.activeSegmentUid = uid;
+            if (this.readingPreviewActive && this.readingPreviewContainer) {
+                syncReadingPreviewActiveUid(this.readingPreviewContainer, uid, {
+                    scrollIntoView: false,
+                });
+            }
+
+            const rows = Array.from(document.querySelectorAll('.translation-row'));
+            const row = rows.find(el => el.dataset.uid === uid) || null;
+            const targetMuid = this.resolveReadingPreviewTargetMuid();
+            const targetTextarea = targetMuid
+                ? document.getElementById(`translation-textarea-${targetMuid}-${uid}`)
+                : null;
+            const scrollTarget = targetTextarea || row;
+
+            if (scrollTarget && typeof scrollTarget.scrollIntoView === 'function') {
+                scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+            }
+            if (targetTextarea && typeof targetTextarea.focus === 'function') {
+                targetTextarea.focus({ preventScroll: true });
+            }
+            if (row) {
+                rows.forEach(el => el.classList.remove('translation-row--preview-located'));
+                void row.offsetWidth;
+                row.classList.add('translation-row--preview-located');
+                clearTimeout(this._highlightRowTimer);
+                this._highlightRowTimer = setTimeout(() => {
+                    row.classList.remove('translation-row--preview-located');
+                }, 1200);
+            }
+        },
         hasUnsavedChanges() {
-            return Object.keys(this.dirtySegments).length > 0 || !!this.structureDraft;
+            return this.pendingSaveCount > 0 || Object.keys(this.dirtySegments).length > 0 || !!this.structureDraft;
         },
         handleBeforeUnload(event) {
             if (!this.hasUnsavedChanges()) return;
@@ -229,6 +454,12 @@ function fetchTranslation() {
             try {
                 await this.initialize();
             } catch (error) {
+                if (error instanceof ColumnStructureConflict) {
+                    // Retry must fetch the grid again instead of reusing a partially loaded snapshot.
+                    this.translations = [];
+                    this.structureRevisions = {};
+                    this.htmlProject = null;
+                }
                 this.loadError = error.message || 'Could not load this text. Retry loading.';
             } finally {
                 this.loading = false;
@@ -337,7 +568,7 @@ function fetchTranslation() {
                 ownRemarkPromise,
             ]);
 
-            this.htmlProject = htmlProject;
+            this.htmlProject = copyHtmlProject(htmlProject);
             if (ownRemark && !this.translations.some(item => item.muid === ownRemark.muid)) {
                 this.translations.push(ownRemark);
             }
@@ -358,6 +589,10 @@ function fetchTranslation() {
             this.applySavedColumnOrder();
 
             this.updateProgress();
+            this.loadReadingPreviewPreferences();
+            this.readingPreviewTargetMuid = this.resolveReadingPreviewTargetMuid();
+            this.refreshVerseSegments();
+            this.refreshReadingPreviewIfActive();
         },
         getColumnOrderKey() {
             const scope = this.muid || `source:${this.sourceMuid}`;
@@ -550,6 +785,7 @@ function fetchTranslation() {
                 this.invalidateHtmlValidation();
             }
             this.updateProgressForValueChange(translation, uid, previousValue, value);
+            this.notifyReadingPreviewSegmentChange(translation, uid);
         },
         hasTranslatedText(value) {
             return typeof value === "string" && value.trim() !== "";
@@ -654,7 +890,7 @@ function fetchTranslation() {
 
             const existingProject = translations.find(project => project.muid === this.htmlProjectName);
             if (!existingProject) {
-                translations.push(this.htmlProject);
+                translations.push(copyHtmlProject(this.htmlProject));
             }
         },
         async withGuard(data, flag, action) {
@@ -675,11 +911,11 @@ function fetchTranslation() {
         },
         async startStructureDraft(operation, uid, element) {
             if (this.relatedProjectsLocked()) return false;
-            if (this.relatedProjectLoads) {
+            if (this.loadingRelatedProjects.size) {
                 displayMessage(element, 'Wait for related projects to finish loading before splitting or merging.');
                 return false;
             }
-            if (Object.keys(this.dirtySegments).length) {
+            if (this.hasUnsavedChanges()) {
                 displayMessage(element, 'Save your pending edits with Enter before splitting or merging.');
                 return false;
             }
@@ -715,6 +951,8 @@ function fetchTranslation() {
                 }
                 this.invalidateHtmlValidation();
                 this.updateProgress();
+                this.refreshVerseSegments();
+                this.refreshReadingPreviewIfActive();
                 return true;
             } catch (error) {
                 displayMessage(element, error.message);
@@ -796,12 +1034,13 @@ function fetchTranslation() {
             this.htmlDraftOverrides = this.structureDraft?.htmlOverrides || {};
             this._restoreTranslations();
             this.translations = this.translations.filter(t => !t._structureAdded);
-            this.htmlProject = this.translations.find(t => t.muid === this.htmlProjectName) || this.htmlProject;
             this.structureDraft = null;
             this.structureDraftError = '';
             this.splitting = false;
             this.merging = false;
             this.invalidateHtmlValidation();
+            this.refreshVerseSegments();
+            this.refreshReadingPreviewIfActive();
         },
         isMergeHighlightedRow(uid) {
             return this.merger_uid === uid;
@@ -866,31 +1105,14 @@ function fetchTranslation() {
             return (window.location.href = `/translation?prefix=${prefix}&muid=${muid}&source=${source}`);
         },
         async findOrCreateObject(key, prefix, source = false) {
-            let obj = this.translations.find(item => item.muid === key);
-            if (!obj) {
-                try {
-                    const remarksMuid = this.sourceMuid || this.muid;
-                    let data;
-                    if (this.isRemarkProject(key)) {
-                        const gid = this.getRemarkGithubId(key);
-                        data = await this.fetchRemarksData(remarksMuid, prefix, gid);
-                        // Only the current user can edit their own remarks
-                        data.can_edit = (gid === this.currentUserGithubId);
-                    } else {
-                        data = await this.fetchData(key, prefix);
-                    }
-                    obj = { canEdit: false, muid: key, prefix: prefix };
-                    obj["data"] = data.data;
-                    obj["canEdit"] = data["can_edit"];
-                    obj.materialized = data.materialized;
-                } catch (error) {
-                    throw error;
-                }
-                if (source) {
-                    obj.isSource = true;
-                }
-                this.translations.push(obj);
+            const existing = this.translations.find(item => item.muid === key);
+            if (existing) return existing;
+
+            const obj = await this.createObject(key, prefix, source);
+            if (key === this.htmlProjectName || key.startsWith('html-')) {
+                this.htmlProject = copyHtmlProject(obj);
             }
+            this.translations.push(obj);
             return obj;
         },
         async createObject(key, prefix, source = false) {
@@ -929,6 +1151,10 @@ function fetchTranslation() {
                 if (!data.data) {
                     throw new Error("Invalid data format from the API");
                 }
+                if (key !== this.sourceMuid && Object.hasOwn(this.structureRevisions, this.sourceMuid) &&
+                    this.structureRevisions[this.sourceMuid] !== data.structure_revision) {
+                    throw new ColumnStructureConflict('The text structure has changed. Reload the page to load the new segments.');
+                }
                 this.structureRevisions[key] = data.structure_revision;
                 return data;
             } catch (error) {
@@ -949,11 +1175,13 @@ function fetchTranslation() {
             targetProject.data = data.data;
             targetProject.canEdit = data.can_edit;
             targetProject.prefix = prefix;
-            this.htmlProject = targetProject;
+            this.htmlProject = copyHtmlProject(targetProject);
         },
         async refreshHtmlProjectAfterSplitMerge(prefix) {
             try {
                 await this.refreshHtmlProject(prefix);
+                this.refreshVerseSegments();
+                this.refreshReadingPreviewIfActive();
             } catch (error) {
                 console.error("Failed to refresh HTML project after split/merge:", error);
                 const toast = document.querySelector("sc-bilara-toast");
@@ -1021,7 +1249,6 @@ function fetchTranslation() {
                     }
                 }
 
-                // Ordinary edits are compared with saved content, not the latest focus value.
                 const key = translation.muid + ':' + uid;
                 const modified = this.isRemarkProject(translation.muid)
                     ? segment !== originalValue
@@ -1088,53 +1315,106 @@ function fetchTranslation() {
                 throw error;
             }
         },
-        async updateHandler(muid, data, element, btnId='btn-translation-commit') {
-            if (this.structureDraft) throw new Error('Confirm or cancel the structure draft before saving.');
-            assertCommentSegmentsEditable(muid, Object.keys(data));
-            const badgeId = `translation-badge-${muid}-${Object.keys(data)[0]}`;
-            if (Object.keys(data).length === 1) {
-                hideBadge(badgeId);
+        applySearchSegmentSave({ muid, prefix, uid, value, revision, materialized } = {}) {
+            if (!muid || !uid || prefix !== this.prefix || this.structureDraft) return;
+            if (this.structureRevisions[this.sourceMuid] && revision !== this.structureRevisions[this.sourceMuid]) return;
+            const isLayout = muid === this.htmlProjectName;
+            if (isLayout) {
+                this.syncSavedHtmlProjectData(muid, { [uid]: value });
             }
+            const column = this.translations.find(item => item.muid === muid && item.prefix === prefix);
+            const dirtyKey = muid + ':' + uid;
+            if (column) {
+                if (materialized !== undefined) column.materialized = materialized;
+                const current = this.getValue(column, uid);
+                if (Object.hasOwn(this.dirtySegments, dirtyKey)) {
+                    if (current === value) {
+                        delete this.dirtySegments[dirtyKey];
+                        if (isLayout) delete this.htmlDraftOverrides[uid];
+                    } else {
+                        this.dirtySegments[dirtyKey] = value;
+                    }
+                } else if (current !== value) {
+                    column.data[uid] = value;
+                    if (!isLayout) {
+                        this.updateProgressForValueChange(column, uid, current, value);
+                        this.notifyReadingPreviewSegmentChange(column, uid);
+                    }
+                }
+            } else if (isLayout && this.htmlDraftOverrides[uid] === value) {
+                delete this.htmlDraftOverrides[uid];
+            }
+            if (isLayout) {
+                this.invalidateHtmlValidation();
+                this.refreshVerseSegments();
+                this.refreshReadingPreviewIfActive();
+            }
+        },
+        async updateHandler(muid, data) {
+            if (this.structureDraft) throw new Error('Confirm or cancel the structure draft before saving.');
+            const prefix = this.prefix;
+            const revision = this.structureRevisions[muid];
+            const isHtmlProject = muid === this.htmlProjectName || muid.startsWith('html-');
+            const prev = saveQueues.get(muid);
+            const run = async () => {
+                if (prev) await prev.catch(() => {});
+                return this.commitGridSegments(muid, prefix, revision, data, isHtmlProject);
+            };
+            this.pendingSaveCount++;
+            const queued = run().finally(() => {
+                this.pendingSaveCount--;
+                if (saveQueues.get(muid) === queued) saveQueues.delete(muid);
+            });
+            saveQueues.set(muid, queued);
+            return queued;
+        },
+        async commitGridSegments(muid, prefix, revision, data, isHtmlProject) {
+            const uids = Object.keys(data);
+            assertCommentSegmentsEditable(muid, uids);
+            const badgeId = `translation-badge-${muid}-${uids[0]}`;
+            if (uids.length === 1) hideBadge(badgeId);
             try {
                 displayBadge(badgeId, BadgeStatus.PENDING);
-                const response = await requestWithTokenRetry(`projects/${muid}/${this.prefix}/`, {
+                const response = await requestWithTokenRetry(`projects/${muid}/${prefix}/`, {
                     credentials: "include",
                     method: "PATCH",
-                    headers: { "Content-Type": "application/json", ...(this.structureRevisions[muid] ? {"X-Structure-Revision": this.structureRevisions[muid]} : {}) },
+                    headers: { "Content-Type": "application/json", ...(revision ? {"X-Structure-Revision": revision} : {}) },
                     body: JSON.stringify(data),
                 });
                 if (!response.ok) {
                     const body = await response.json().catch(() => null);
                     throw new Error(body?.detail ?? `Server error (${response.status})`);
                 }
-                if (muid && muid.startsWith('html-')) {
-                    Object.keys(data).forEach(uid => delete this.htmlDraftOverrides[uid]);
-                }
                 const { materialized } = await response.json();
+                if (isHtmlProject) {
+                    this.syncSavedHtmlProjectData(muid, data);
+                }
                 const column = this.translations.find(t => t.muid === muid);
                 if (column) column.materialized = materialized;
                 for (const [uid, value] of Object.entries(data)) {
                     const key = muid + ":" + uid;
-                    if (column?.data[uid] === value) delete this.dirtySegments[key];
-                    else if (column) this.dirtySegments[key] = value;
+                    if (column) {
+                        if (column.data[uid] === value) delete this.dirtySegments[key];
+                        else this.dirtySegments[key] = value;
+                    }
+                    if (isHtmlProject && (!column || column.data[uid] === value)) {
+                        delete this.htmlDraftOverrides[uid];
+                    }
                 }
-                // if (!taskID) {
-                //     displayMessage(
-                //         element,
-                //         "There has been an error. Please retry in a few moments. If the issue persists, please contact the administrator.",
-                //         "failure",
-                //     );
-                // }
-                if (Object.keys(data).length > 1) {
-                    // displayMessage(
-                    //     element,
-                    //     "Your changes have reached the server. They are being processed at the moment. This may take some time. Please continue your work as normal.",
-                    // );
+                if (isHtmlProject && !column) {
+                    this.refreshVerseSegments();
+                    this.refreshReadingPreviewIfActive();
+                }
+                if (uids.length > 1) {
                     const toast = document.querySelector('sc-bilara-toast');
                     toast.show('Your changes have reached the server. They are being processed at the moment. This may take some time. Please continue your work as normal.', 'success');
                 }
-                if (Object.keys(data).length === 1) {
-                    displayBadge(badgeId, BadgeStatus.COMMITTED);
+                if (uids.length === 1) {
+                    if (Object.hasOwn(this.dirtySegments, muid + ':' + uids[0])) {
+                        hideBadge(badgeId);
+                    } else {
+                        displayBadge(badgeId, BadgeStatus.COMMITTED);
+                    }
                 }
             } catch (error) {
                 displayBadge(badgeId, BadgeStatus.ERROR);
@@ -1243,9 +1523,12 @@ function fetchTranslation() {
             this.structureDraft = null;
             this.htmlDraftOverrides = {};
             this.dirtySegments = {};
-            this.htmlProject = this.translations.find(t => t.muid === this.htmlProjectName) || this.htmlProject;
+            const htmlColumn = this.translations.find(t => t.muid === this.htmlProjectName);
+            if (htmlColumn) this.htmlProject = copyHtmlProject(htmlColumn);
             this.invalidateHtmlValidation();
             this._commitSplitMergeOperation();
+            this.refreshVerseSegments();
+            this.refreshReadingPreviewIfActive();
             localStorage.removeItem(this.structureRecoveryKey());
             const modes = this._buildSplitMergePublishModeMap(result);
             return {affectedFiles: result.projects.map(p => this._buildAffectedFile('/' + p.path, p.muid, p.muid === this.sourceMuid ? 'main' : 'related', modes)),
@@ -1305,14 +1588,24 @@ function fetchTranslation() {
             return tags.filter(t => !validNames.has(t));
         },
         async toggleRelatedProject(project) {
-            if (this.relatedProjectsLocked()) return false;
+            if (this.relatedProjectsLocked() || this.loadingRelatedProjects.has(project)) return false;
             const index = this.translations.findIndex(t => t.muid === project);
             if (index > -1) {
+                const columnPrefix = project + ':';
+                const dirtyKeys = Object.keys(this.dirtySegments).filter(k => k.startsWith(columnPrefix));
+                if (dirtyKeys.length > 0 && !confirm('Discard unsaved edits in this column?')) {
+                    return false;
+                }
                 this.translations.splice(index, 1);
+                for (const key of dirtyKeys) delete this.dirtySegments[key];
+                if (project === this.htmlProjectName || project.startsWith('html-')) {
+                    this.htmlDraftOverrides = {};
+                    this.invalidateHtmlValidation();
+                }
                 const saved = this.getSavedRelatedProjects().filter(p => p !== project);
                 this.saveRelatedProjects(saved);
             } else {
-                this.relatedProjectLoads++;
+                this.loadingRelatedProjects.add(project);
                 try {
                     await this.findOrCreateObject(project, this.prefix);
                     const saved = this.getSavedRelatedProjects();
@@ -1323,11 +1616,18 @@ function fetchTranslation() {
                     this.applySavedColumnOrder();
                     this.saveColumnOrder();
                 } catch (error) {
+                    if (error instanceof ColumnStructureConflict) {
+                        document.querySelector('sc-bilara-toast')?.show(error.message, 'error', 6000);
+                        return false;
+                    }
                     throw error;
                 } finally {
-                    this.relatedProjectLoads--;
+                    this.loadingRelatedProjects.delete(project);
                 }
             }
+            this.readingPreviewTargetMuid = this.resolveReadingPreviewTargetMuid();
+            this.refreshVerseSegments();
+            this.refreshReadingPreviewIfActive();
             return true;
         },
         getSavedRelatedProjects() {
@@ -1358,6 +1658,9 @@ function fetchTranslation() {
                 if (!obj) continue;
                 if (!this.translations.some(item => item.muid === obj.muid)) {
                     this.translations.push(obj);
+                    if (obj.muid === this.htmlProjectName || obj.muid?.startsWith('html-')) {
+                        this.htmlProject = copyHtmlProject(obj);
+                    }
                 }
                 loadedProjects.push(project);
             }
