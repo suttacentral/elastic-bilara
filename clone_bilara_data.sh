@@ -12,4 +12,9 @@ do
     echo "No repository in $dir, cloning..."
     git clone -b "$branch" "$BILARA_DATA_REPO" "$dir"
   fi
+
+  if [ "$branch" = "unpublished" ]; then
+    git -C "$dir" config --replace-all remote.origin.fetch "+refs/heads/unpublished:refs/remotes/origin/unpublished"
+    git -C "$dir" config --add remote.origin.fetch "+refs/heads/published:refs/remotes/origin/published"
+  fi
 done

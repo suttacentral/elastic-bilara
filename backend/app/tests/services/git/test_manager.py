@@ -6,7 +6,7 @@ import pytest
 from app.services.git.manager import GitManager
 from app.services.projects.utils import write_json_data
 from pygit2 import (Blob, GIT_MERGE_ANALYSIS_NORMAL, GitError, Index, Oid,
-                    Repository, Signature, init_repository)
+                    Repository, Signature, clone_repository, init_repository)
 from pygit2.enums import MergeFavor
 from search.utils import get_json_data
 
@@ -29,7 +29,65 @@ class TestManager:
 
         git_manager.pull(branch)
 
+        remote.fetch.assert_called_once_with(
+            refspecs=[
+                "+refs/heads/unpublished:refs/remotes/origin/unpublished",
+                "+refs/heads/published:refs/remotes/origin/published",
+            ]
+        )
         branch.merge.assert_called_once_with(remote_hash_id, favor=MergeFavor.OURS)
+
+    def test_pull_unpublished_ignores_unrelated_remote_pr_branches(self, tmp_path):
+        sig = Signature("test", "test@example.com")
+        origin = init_repository(tmp_path / "origin.git", bare=True)
+        tree = origin.TreeBuilder().write()
+        base = origin.create_commit("refs/heads/unpublished", sig, sig, "base", tree, [])
+        origin.create_commit("refs/heads/published", sig, sig, "published", tree, [base])
+
+        work_dir = tmp_path / "work_unpublished"
+        published_dir = tmp_path / "work_published"
+        init_repository(published_dir)
+        work = clone_repository(str(origin.path), str(work_dir), checkout_branch="unpublished")
+
+        # Add a new remote PR branch after cloning; pulling unpublished must not fetch it.
+        origin.create_commit("refs/heads/pr-unrelated", sig, sig, "pr", tree, [base])
+        updated_unpublished = origin.create_commit("refs/heads/unpublished", sig, sig, "next", tree, [base])
+
+        manager = GitManager.__new__(GitManager)
+        manager.unpublished = work
+        manager.published = Repository(str(published_dir))
+        manager.author = sig
+        manager.committer = sig
+
+        manager.pull(manager.unpublished)
+
+        assert manager.unpublished.head.target == updated_unpublished
+        assert "refs/remotes/origin/unpublished" in manager.unpublished.references
+        assert "refs/remotes/origin/published" in manager.unpublished.references
+        assert "refs/remotes/origin/pr-unrelated" not in manager.unpublished.references
+
+    def test_pull_unpublished_respects_custom_remote_name(self, git_manager):
+        remote_hash_id = Oid(hex="1" * 40)
+        branch = Mock()
+        branch.workdir = git_manager.unpublished.workdir
+        remote = Mock()
+        remote.name = "upstream"
+        branch.remotes = [remote]
+        branch.head.shorthand = "unpublished"
+        branch.lookup_reference.return_value.target = remote_hash_id
+        branch.revparse_single.return_value.id = Oid(hex="3" * 40)
+        branch.merge_analysis.return_value = (GIT_MERGE_ANALYSIS_NORMAL, None)
+        branch.index.conflicts = None
+        git_manager.get_filenames_from_diff = Mock(return_value=[])
+
+        git_manager.pull(branch, remote_name="upstream")
+
+        remote.fetch.assert_called_once_with(
+            refspecs=[
+                "+refs/heads/unpublished:refs/remotes/upstream/unpublished",
+                "+refs/heads/published:refs/remotes/upstream/published",
+            ]
+        )
 
     @pytest.mark.parametrize("force", [True, False])
     def test_checkout_without_new_remote_branch(self, force, git_manager):

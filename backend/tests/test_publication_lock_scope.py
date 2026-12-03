@@ -125,7 +125,7 @@ def test_pull_fetches_unlocked_then_recovers_and_merges_locked(store, mode):
     if mode == 'conflict':
         branch.index.conflicts = [('ours', 'theirs')]
 
-    def fetch():
+    def fetch(*args, **kwargs):
         assert not is_locked(store)
         # Another local commit can complete during the network request.
         branch.revparse_single.return_value.id = 'head-after-fetch'
@@ -149,7 +149,12 @@ def test_pull_fetches_unlocked_then_recovers_and_merges_locked(store, mode):
             manager.pull(branch)
     else:
         assert manager.pull(branch, force=mode == 'force') == []
-    remote.fetch.assert_called_once()
+    remote.fetch.assert_called_once_with(
+        refspecs=[
+            '+refs/heads/unpublished:refs/remotes/origin/unpublished',
+            '+refs/heads/published:refs/remotes/origin/published',
+        ]
+    )
     assert manager.get_filenames_from_diff.call_args.args[0] == 'head-after-fetch'
     assert not is_locked(store)
 
@@ -164,5 +169,5 @@ def test_published_pull_proceeds_while_unpublished_is_locked(store, tmp_path):
         with store.locked():
             result = executor.submit(manager.pull, branch)
             assert result.result(timeout=2) == []
-    remote.fetch.assert_called_once()
+    remote.fetch.assert_called_once_with()
     branch.checkout_tree.assert_called_once()

@@ -45,6 +45,13 @@ class GitManager:
         self.pull_requests = GithubPullRequests(github, settings.GITHUB_REPO)
         self.repo_owner: str = settings.GITHUB_REPO.split("/")[0]
 
+    @staticmethod
+    def _unpublished_fetch_refspecs(branch_name: str, remote_name: str) -> list[str]:
+        # Only track the active unpublished branch and published baseline so
+        # routine commits never pull hundreds of unrelated PR branches.
+        branches = list(dict.fromkeys((branch_name, "published")))
+        return [f"+refs/heads/{name}:refs/remotes/{remote_name}/{name}" for name in branches]
+
     def pull(
         self, branch: Repository = "published", force: bool = False, remote_name: str = "origin",
         fail_on_conflict: bool = False,
@@ -53,11 +60,14 @@ class GitManager:
             raise GitError(f"Branch {branch} not found")
         for remote in branch.remotes:
             if remote.name == remote_name:
-                remote.fetch()
-                # Fetch only updates remote refs/objects. Recover the local pair and
-                # read HEAD under the checkout lock before deciding how to merge.
                 work = Path(branch.workdir).resolve()
                 unpublished = work == Path(self.unpublished.workdir).resolve()
+                if unpublished:
+                    remote.fetch(refspecs=self._unpublished_fetch_refspecs(branch.head.shorthand, remote_name))
+                else:
+                    remote.fetch()
+                # Fetch only updates remote refs/objects. Recover the local pair and
+                # read HEAD under the checkout lock before deciding how to merge.
                 lock = checkout_lock(work) if unpublished else nullcontext()
                 with lock:
                     if unpublished:

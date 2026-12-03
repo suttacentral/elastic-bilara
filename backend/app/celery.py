@@ -10,3 +10,8 @@ celery_app.conf.task_queues = {
     "commit_queue": {"exchange": "commit_queue", "routing_key": "commit_queue"},
     "sync_queue": {"exchange": "sync_queue", "routing_key": "sync_queue"},
 }
+
+# Recycle prefork workers periodically so pygit2/libgit2 heap and packfile mmaps
+# do not accumulate indefinitely in long-lived worker processes.
+celery_app.conf.worker_max_tasks_per_child = 200
+celery_app.conf.worker_max_memory_per_child = 800_000  # KiB (~781 MiB)
