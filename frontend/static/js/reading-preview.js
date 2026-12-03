@@ -146,13 +146,40 @@ function sanitizeReadingHtml(rawHtml) {
     return normalizeReadingLinks(sanitized);
 }
 
-function assembleReadingLayout(uids, htmlData, renderSegment) {
+function assembleReadingLayout(uids, htmlData, renderSegment, { joiner = '\n' } = {}) {
     return uids.map(uid => {
         const markup = htmlData?.[uid];
         const layout = typeof markup === 'string' && markup.trim() ? markup : '<p>{}</p>';
         const segment = renderSegment(uid);
         return layout.includes('{}') ? layout.replace('{}', () => segment) : layout + segment;
-    }).join('\n');
+    }).join(joiner);
+}
+
+function getReadingLangCode(muid) {
+    return typeof muid === 'string' ? (muid.split('-')[1] || '').toLowerCase() : '';
+}
+
+function _stripInlineHtmlForBoundary(text) {
+    const str = String(text ?? '');
+    if (!str.includes('<')) return str;
+    return str.replace(/<!--[\s\S]*?-->|<\/?[a-z][^>]*>/gi, '');
+}
+
+function _isThaiSentenceEnd({ sourceText, targetText, targetLang, mode }) {
+    if (targetLang !== 'th' || mode !== 'translation') return false;
+    if (typeof targetText !== 'string' || !targetText.trim()) return false;
+
+    const tgtPlain = _stripInlineHtmlForBoundary(targetText);
+    // Skip if translator already entered >= 2 trailing spaces or explicit sentence punctuation.
+    if (/[ \u00A0]{2,}$/.test(tgtPlain)) return false;
+    if (/[.?!。！？]["”’'»)\]]*$/u.test(tgtPlain.trim())) return false;
+
+    const srcTrimmed = _stripInlineHtmlForBoundary(sourceText).trim();
+    return (
+        srcTrimmed.length >= 2 &&
+        /[.?!]["”’'»)\]]*$/u.test(srcTrimmed) &&
+        !/(?:\.\.\.|…)["”’'»)\]]*$/u.test(srcTrimmed)
+    );
 }
 
 function extractVerseUids(uids, htmlData) {
@@ -258,7 +285,7 @@ function countVerseMetrics(text, muid) {
     };
 }
 
-function buildSegmentInnerHtml({ uid, targetText, sourceText, mode = 'translation', isActive = false }) {
+function buildSegmentInnerHtml({ uid, targetText, sourceText, mode = 'translation', isActive = false, targetLang = '' }) {
     const hasTarget = typeof targetText === 'string' && targetText.trim() !== '';
     const escapedUid = escapeReadingText(uid);
     const renderedTarget = hasTarget ? renderReadingSegmentContent(targetText) : '';
@@ -272,7 +299,10 @@ function buildSegmentInnerHtml({ uid, targetText, sourceText, mode = 'translatio
     }
 
     if (hasTarget) {
-        return `<span class="reading-seg${activeClass}" data-uid="${escapedUid}" tabindex="0">${renderedTarget}</span>`;
+        const thaiSentenceEndClass = _isThaiSentenceEnd({ sourceText, targetText, targetLang, mode })
+            ? ' reading-seg--th-sentence-end'
+            : '';
+        return `<span class="reading-seg${activeClass}${thaiSentenceEndClass}" data-uid="${escapedUid}" tabindex="0">${renderedTarget}</span>`;
     }
 
     return `<span class="reading-seg reading-seg--untranslated${activeClass}" data-uid="${escapedUid}" data-untranslated="true" tabindex="0">${renderedSource || escapedUid}</span>`;
@@ -285,18 +315,21 @@ function buildReadingPreviewHtml({
     sourceData,
     mode = 'translation',
     activeUid = '',
+    targetMuid = '',
 }) {
     if (!Array.isArray(uids) || uids.length === 0) {
         return '';
     }
 
+    const targetLang = getReadingLangCode(targetMuid);
     const layout = assembleReadingLayout(uids, htmlData, uid => buildSegmentInnerHtml({
         uid,
         targetText: targetData?.[uid],
         sourceText: sourceData?.[uid],
         mode,
         isActive: uid === activeUid,
-    }));
+        targetLang,
+    }), { joiner: targetLang === 'th' ? '' : '\n' });
     return sanitizeReadingHtml(layout);
 }
 
@@ -305,11 +338,12 @@ function findReadingSegmentElement(container, uid) {
     return container.querySelector(`.reading-seg[data-uid="${CSS.escape(uid)}"]`);
 }
 
-function updateReadingPreviewSegment(container, { uid, targetText, sourceText, mode = 'translation' }) {
+function updateReadingPreviewSegment(container, { uid, targetText, sourceText, mode = 'translation', targetMuid = '' }) {
     const el = findReadingSegmentElement(container, uid);
     if (!el) return false;
 
     const hasTarget = typeof targetText === 'string' && targetText.trim() !== '';
+    const targetLang = getReadingLangCode(targetMuid);
 
     if (mode === 'bilingual') {
         const rootEl = el.querySelector('.reading-seg__root');
@@ -325,6 +359,10 @@ function updateReadingPreviewSegment(container, { uid, targetText, sourceText, m
             : (sourceText ? renderReadingSegmentContent(sourceText) : escapeReadingText(uid));
     }
 
+    el.classList.toggle(
+        'reading-seg--th-sentence-end',
+        _isThaiSentenceEnd({ sourceText, targetText, targetLang, mode }),
+    );
     el.classList.toggle('reading-seg--untranslated', !hasTarget);
     if (hasTarget) {
         el.removeAttribute('data-untranslated');

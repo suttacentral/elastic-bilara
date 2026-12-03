@@ -66,6 +66,16 @@ function fetchTranslation() {
             warnings: [],
             checkedSegments: 0,
         },
+        translationQa: {
+            statusByMuid: {},
+            targetMuid: '',
+            issues: [],
+            consistencyGroups: [],
+            checkedSegments: 0,
+            activeRule: 'all',
+            fixingGroupKey: '',
+            draftByGroup: {},
+        },
         tagProjectName: '',
         tagProject: null,
         availableTags: [],
@@ -226,6 +236,193 @@ function fetchTranslation() {
                 textarea.setSelectionRange(offset, offset);
             });
         },
+        getTranslationQaStatus(muid) {
+            return (muid && this.translationQa.statusByMuid[muid]) || 'idle';
+        },
+        invalidateTranslationQa(muid) {
+            if (muid) {
+                if (this.translationQa.statusByMuid[muid] && this.translationQa.statusByMuid[muid] !== 'idle') {
+                    this.translationQa.statusByMuid[muid] = 'idle';
+                }
+                return;
+            }
+            this.translationQa.statusByMuid = {};
+        },
+        canFixTranslationQaColumn() {
+            const muid = this.translationQa.targetMuid;
+            if (!muid || this.structureDraft) return false;
+            const column = this.translations.find(t => t.muid === muid);
+            return !!(column && column.canEdit);
+        },
+        getFilteredTranslationQaIssues() {
+            const { issues, activeRule } = this.translationQa;
+            if (!Array.isArray(issues)) return [];
+            if (activeRule === 'all') return issues;
+            return issues.filter(issue => issue.rule === activeRule);
+        },
+        getTranslationQaRuleCount(rule) {
+            const issues = this.translationQa.issues || [];
+            if (rule === 'all') return issues.length;
+            return issues.filter(issue => issue.rule === rule).length;
+        },
+        countConsistencyDiffUids(group, customText) {
+            const muid = this.translationQa.targetMuid;
+            const column = this.translations.find(t => t.muid === muid);
+            if (!column || !group || !Array.isArray(group.variants)) return 0;
+            const targetText = typeof customText === 'string'
+                ? customText
+                : (this.translationQa.draftByGroup[group.groupKey] ?? '');
+            let count = 0;
+            for (const variant of group.variants) {
+                for (const uid of variant.uids) {
+                    if (this.getValue(column, uid) !== targetText && this.canEditSegment(column, uid)) {
+                        count++;
+                    }
+                }
+            }
+            return count;
+        },
+        runTranslationQa(muid, options = {}) {
+            if (typeof lintTranslationSegments !== 'function' || !muid) return null;
+            const sourceColumn = this.translations.find(t => t.isSource);
+            const targetColumn = this.translations.find(t => t.muid === muid);
+            if (!sourceColumn || !targetColumn) return null;
+
+            const result = lintTranslationSegments({
+                uids: Object.keys(sourceColumn.data || {}),
+                sourceData: sourceColumn.data || {},
+                targetData: targetColumn.data || {},
+                targetMuid: muid,
+                sourceMuid: sourceColumn.muid,
+                htmlData: this.getEffectiveHtmlData(),
+            });
+
+            const status = result.summary.errors > 0
+                ? 'error'
+                : (result.summary.warnings > 0 ? 'warning' : 'valid');
+
+            const draftByGroup = {};
+            for (const group of result.consistencyGroups) {
+                draftByGroup[group.groupKey] = group.variants[0]?.text ?? '';
+            }
+
+            this.translationQa = {
+                ...this.translationQa,
+                statusByMuid: {
+                    ...this.translationQa.statusByMuid,
+                    [muid]: status,
+                },
+                targetMuid: muid,
+                issues: result.issues,
+                consistencyGroups: result.consistencyGroups,
+                checkedSegments: result.checkedSegments,
+                activeRule: 'all',
+                fixingGroupKey: '',
+                draftByGroup,
+            };
+
+            const dialog = document.querySelector('.dialog-translation-qa');
+            if (result.issues.length > 0) {
+                if (options.openDialog !== false) {
+                    dialog?.show?.();
+                }
+            } else {
+                dialog?.hide?.();
+                document.querySelector('sc-bilara-toast')?.show(
+                    `Translation QA passed (${result.checkedSegments} segments checked).`,
+                    'success',
+                );
+            }
+            return result;
+        },
+        focusTranslationQaIssue(issue) {
+            if (!issue || !issue.uid) return;
+            document.querySelector('.dialog-translation-qa')?.hide?.();
+            const targetMuid = issue.muid || this.translationQa.targetMuid;
+            requestAnimationFrame(() => {
+                const rows = Array.from(document.querySelectorAll('.translation-row'));
+                const row = rows.find(el => el.dataset.uid === issue.uid) || null;
+                const textarea = targetMuid
+                    ? document.getElementById(`translation-textarea-${targetMuid}-${issue.uid}`)
+                    : null;
+                const scrollTarget = textarea || row;
+                if (scrollTarget && typeof scrollTarget.scrollIntoView === 'function') {
+                    scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+                }
+                if (textarea && typeof textarea.focus === 'function') {
+                    textarea.focus({ preventScroll: true });
+                    const rawOffset = Number(issue.offset) || 0;
+                    const start = Math.max(0, Math.min(rawOffset, textarea.value.length));
+                    const end = Math.max(start, Math.min(start + (Number(issue.length) || 0), textarea.value.length));
+                    if (typeof textarea.setSelectionRange === 'function') {
+                        textarea.setSelectionRange(start, end);
+                    }
+                }
+                if (row) {
+                    this._pulseGridRow(row, rows);
+                }
+            });
+        },
+        selectConsistencyVariant(groupKey, text) {
+            this.translationQa.draftByGroup = {
+                ...this.translationQa.draftByGroup,
+                [groupKey]: text,
+            };
+        },
+        async applyConsistencyFix(group, customText) {
+            if (!group || this.translationQa.fixingGroupKey || this.structureDraft) return false;
+            const targetMuid = this.translationQa.targetMuid;
+            const column = this.translations.find(t => t.muid === targetMuid);
+            if (!column || !column.canEdit) return false;
+
+            const chosenText = typeof customText === 'string'
+                ? customText
+                : (this.translationQa.draftByGroup[group.groupKey] ?? '');
+            const uidsToUpdate = [];
+            for (const variant of group.variants || []) {
+                for (const uid of variant.uids) {
+                    if (this.getValue(column, uid) !== chosenText && this.canEditSegment(column, uid)) {
+                        uidsToUpdate.push(uid);
+                    }
+                }
+            }
+            if (uidsToUpdate.length === 0) return false;
+
+            if (!confirm(`Apply and save "${chosenText}" to ${uidsToUpdate.length} segment(s)?`)) {
+                return false;
+            }
+
+            const patchData = {};
+            this.translationQa.fixingGroupKey = group.groupKey;
+            try {
+                for (const uid of uidsToUpdate) {
+                    this.setValue(column, uid, chosenText);
+                    patchData[uid] = chosenText;
+                }
+                await this.updateHandler(targetMuid, patchData);
+                this.runTranslationQa(targetMuid);
+                return true;
+            } catch (error) {
+                document.querySelector('sc-bilara-toast')?.show(
+                    `Failed to save unified translation: ${error.message}`,
+                    'danger',
+                    5000,
+                );
+                return false;
+            } finally {
+                this.translationQa.fixingGroupKey = '';
+            }
+        },
+        _pulseGridRow(row, rows = Array.from(document.querySelectorAll('.translation-row'))) {
+            if (!row) return;
+            rows.forEach(el => el.classList.remove('translation-row--preview-located'));
+            void row.offsetWidth;
+            row.classList.add('translation-row--preview-located');
+            clearTimeout(this._highlightRowTimer);
+            this._highlightRowTimer = setTimeout(() => {
+                row.classList.remove('translation-row--preview-located');
+            }, 1200);
+        },
         scrollToUrlSegment(gridBody) {
             const uid = new URLSearchParams(window.location.search).get('uid');
             if (!uid) return;
@@ -354,6 +551,12 @@ function fetchTranslation() {
             const targetTranslation = targetMuid
                 ? this.translations.find(t => t.muid === targetMuid)
                 : null;
+            const targetLang = typeof getReadingLangCode === 'function' ? getReadingLangCode(targetMuid) : '';
+            if (targetLang) {
+                container.setAttribute('lang', targetLang);
+            } else {
+                container.removeAttribute('lang');
+            }
             container.innerHTML = buildReadingPreviewHtml({
                 uids,
                 htmlData: this.getEffectiveHtmlData(),
@@ -361,6 +564,7 @@ function fetchTranslation() {
                 sourceData: sourceTranslation?.data || null,
                 mode: this.readingPreviewMode,
                 activeUid: this.activeSegmentUid,
+                targetMuid,
             });
             if (this.activeSegmentUid) {
                 syncReadingPreviewActiveUid(container, this.activeSegmentUid, {
@@ -390,6 +594,7 @@ function fetchTranslation() {
                 targetText: targetTranslation?.data?.[uid] || '',
                 sourceText: sourceTranslation?.data?.[uid] || '',
                 mode: this.readingPreviewMode,
+                targetMuid,
             });
             if (!updated) {
                 this.renderReadingPreview(this.readingPreviewContainer);
@@ -428,13 +633,7 @@ function fetchTranslation() {
                 targetTextarea.focus({ preventScroll: true });
             }
             if (row) {
-                rows.forEach(el => el.classList.remove('translation-row--preview-located'));
-                void row.offsetWidth;
-                row.classList.add('translation-row--preview-located');
-                clearTimeout(this._highlightRowTimer);
-                this._highlightRowTimer = setTimeout(() => {
-                    row.classList.remove('translation-row--preview-located');
-                }, 1200);
+                this._pulseGridRow(row, rows);
             }
         },
         hasUnsavedChanges() {
@@ -783,6 +982,8 @@ function fetchTranslation() {
             if (translation.muid && translation.muid.startsWith('html-')) {
                 this.htmlDraftOverrides[uid] = value;
                 this.invalidateHtmlValidation();
+            } else if (translation.muid && translation.muid.startsWith('translation-')) {
+                this.invalidateTranslationQa(translation.muid);
             }
             this.updateProgressForValueChange(translation, uid, previousValue, value);
             this.notifyReadingPreviewSegmentChange(translation, uid);
@@ -950,6 +1151,7 @@ function fetchTranslation() {
                     if (column) column.data = JSON.parse(JSON.stringify(project.data));
                 }
                 this.invalidateHtmlValidation();
+                this.invalidateTranslationQa();
                 this.updateProgress();
                 this.refreshVerseSegments();
                 this.refreshReadingPreviewIfActive();
@@ -1039,6 +1241,7 @@ function fetchTranslation() {
             this.splitting = false;
             this.merging = false;
             this.invalidateHtmlValidation();
+            this.invalidateTranslationQa();
             this.refreshVerseSegments();
             this.refreshReadingPreviewIfActive();
         },
@@ -1346,6 +1549,7 @@ function fetchTranslation() {
             }
             if (isLayout) {
                 this.invalidateHtmlValidation();
+                this.invalidateTranslationQa();
                 this.refreshVerseSegments();
                 this.refreshReadingPreviewIfActive();
             }
@@ -1526,6 +1730,7 @@ function fetchTranslation() {
             const htmlColumn = this.translations.find(t => t.muid === this.htmlProjectName);
             if (htmlColumn) this.htmlProject = copyHtmlProject(htmlColumn);
             this.invalidateHtmlValidation();
+            this.invalidateTranslationQa();
             this._commitSplitMergeOperation();
             this.refreshVerseSegments();
             this.refreshReadingPreviewIfActive();
@@ -1601,6 +1806,13 @@ function fetchTranslation() {
                 if (project === this.htmlProjectName || project.startsWith('html-')) {
                     this.htmlDraftOverrides = {};
                     this.invalidateHtmlValidation();
+                } else if (project.startsWith('translation-')) {
+                    const nextStatuses = { ...this.translationQa.statusByMuid };
+                    delete nextStatuses[project];
+                    this.translationQa.statusByMuid = nextStatuses;
+                    if (this.translationQa.targetMuid === project) {
+                        this.translationQa.targetMuid = '';
+                    }
                 }
                 const saved = this.getSavedRelatedProjects().filter(p => p !== project);
                 this.saveRelatedProjects(saved);

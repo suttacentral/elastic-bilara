@@ -296,6 +296,99 @@ describe('reading-preview core module', () => {
         expect(untranslatedSeg.textContent).toBe('Kathaṁ nu tvaṁ, mārisa, oghamatarīti?');
     });
 
+    test('buildReadingPreviewHtml and updateReadingPreviewSegment preserve Thai double spaces and mark sentence boundaries', () => {
+        const uids = ['mn26:3.1', 'mn26:3.2', 'mn26:3.3', 'mn26:3.4', 'mn26:3.5'];
+        const htmlData = {
+            'mn26:3.1': '<p>{}',
+            'mn26:3.2': '{}',
+            'mn26:3.3': '{}',
+            'mn26:3.4': '{}',
+            'mn26:3.5': '{}</p>',
+        };
+        const sourceData = {
+            'mn26:3.1': 'Evaṁ āmantesi:',
+            'mn26:3.2': 'Pabbajituṁ.',
+            'mn26:3.3': 'Ekassa?',
+            'mn26:3.4': 'Dvīhi...',
+            'mn26:3.5': 'Tiṭṭhati.',
+        };
+        const targetData = {
+            'mn26:3.1': 'เมื่อพระองค์ตรัสว่า  พระองค์จึงตอบว่า ',
+            'mn26:3.2': 'เพื่อพักกลางวันกันเถิด ',
+            'mn26:3.3': 'มีผู้เดียวหรือ  ',
+            'mn26:3.4': 'สองคน ',
+            'mn26:3.5': 'สถิตอยู่. ',
+        };
+
+        const html = buildReadingPreviewHtml({
+            uids,
+            htmlData,
+            targetData,
+            sourceData,
+            mode: 'translation',
+            targetMuid: 'translation-th-dhiranandi',
+        });
+
+        // No extra newline joiner between adjacent segments for Thai.
+        expect(html).not.toContain('</span>\n<span');
+
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = html;
+
+        const seg1 = wrapper.querySelector('.reading-seg[data-uid="mn26:3.1"]');
+        const seg2 = wrapper.querySelector('.reading-seg[data-uid="mn26:3.2"]');
+        const seg3 = wrapper.querySelector('.reading-seg[data-uid="mn26:3.3"]');
+        const seg4 = wrapper.querySelector('.reading-seg[data-uid="mn26:3.4"]');
+        const seg5 = wrapper.querySelector('.reading-seg[data-uid="mn26:3.5"]');
+
+        expect(seg1.textContent).toBe('เมื่อพระองค์ตรัสว่า  พระองค์จึงตอบว่า ');
+        expect(seg1.classList.contains('reading-seg--th-sentence-end')).toBe(false); // ends with ':'
+        expect(seg2.classList.contains('reading-seg--th-sentence-end')).toBe(true);  // source ends with '.' and single trailing space
+        expect(seg3.classList.contains('reading-seg--th-sentence-end')).toBe(false); // already has 2 trailing spaces
+        expect(seg4.classList.contains('reading-seg--th-sentence-end')).toBe(false); // ellipsis '...'
+        expect(seg5.classList.contains('reading-seg--th-sentence-end')).toBe(false); // explicit '.' in translation
+
+        // Incremental edit: adding two trailing spaces clears the CSS boundary hint; removing one restores it.
+        updateReadingPreviewSegment(wrapper, {
+            uid: 'mn26:3.2',
+            sourceText: sourceData['mn26:3.2'],
+            targetText: 'เพื่อพักกลางวันกันเถิด  ',
+            mode: 'translation',
+            targetMuid: 'translation-th-dhiranandi',
+        });
+        expect(seg2.textContent).toBe('เพื่อพักกลางวันกันเถิด  ');
+        expect(seg2.classList.contains('reading-seg--th-sentence-end')).toBe(false);
+
+        updateReadingPreviewSegment(wrapper, {
+            uid: 'mn26:3.2',
+            sourceText: sourceData['mn26:3.2'],
+            targetText: 'เพื่อพักกลางวันกันเถิด ',
+            mode: 'translation',
+            targetMuid: 'translation-th-dhiranandi',
+        });
+        expect(seg2.classList.contains('reading-seg--th-sentence-end')).toBe(true);
+
+        // Controller sets lang="th" on the preview container and CSS preserves spaces & sentence-end padding.
+        const state = fetchTranslation();
+        state.translations = [
+            { muid: 'root-pli-ms', isSource: true, data: { 'mn26:3.2': 'Pabbajituṁ.' } },
+            { muid: 'translation-th-dhiranandi', canEdit: true, data: { 'mn26:3.2': 'เพื่อพักกลางวันกันเถิด ' } },
+            { muid: 'translation-zh-test', canEdit: false, data: { 'mn26:3.2': '禅修。' } },
+        ];
+        state.readingPreviewTargetMuid = 'translation-th-dhiranandi';
+        const previewContainer = document.createElement('div');
+        state.renderReadingPreview(previewContainer);
+        expect(previewContainer.getAttribute('lang')).toBe('th');
+
+        state.readingPreviewTargetMuid = 'translation-zh-test';
+        state.renderReadingPreview(previewContainer);
+        expect(previewContainer.getAttribute('lang')).toBe('zh');
+
+        expect(translationCssContent).toContain('.reading-preview__content[lang="th"]');
+        expect(translationCssContent).toContain('white-space: break-spaces;');
+        expect(translationCssContent).toContain('padding-right: 0.35em;');
+    });
+
     test('buildReadingPreviewHtml supports bilingual mode, fallback without HTML, and strips XSS', () => {
         const html = buildReadingPreviewHtml({
             uids: ['mn1:1.1', 'mn1:1.2'],

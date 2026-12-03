@@ -19,6 +19,7 @@
     <script src="./static/js/segment-permissions.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/dompurify@3.4.12/dist/purify.min.js"></script>
     <script src="./static/js/reading-preview.js"></script>
+    <script src="./static/js/translation-linter.js"></script>
     <script src="./static/js/translation.js"></script>
     <script src="./static/js/search.js"></script>
     <script src="./static/js/pullRequest.js"></script>
@@ -133,6 +134,105 @@
             </div>
             <sl-button slot="footer" variant="primary"
                 @click="document.querySelector('.dialog-html-validation').hide()">Close</sl-button>
+        </sl-dialog>
+
+        <sl-dialog label="Translation QA" class="dialog-translation-qa">
+            <div class="translation-qa-dialog" aria-live="polite">
+                <p class="translation-qa-dialog__summary"
+                    x-text="translationQa.targetMuid
+                        ? translationQa.targetMuid + ' · ' + translationQa.checkedSegments + ' segments · ' + translationQa.issues.length + ' issues'
+                        : 'Select a translation column to inspect.'">
+                </p>
+
+                <div class="translation-qa-dialog__filters" role="tablist" aria-label="Filter QA issues">
+                    <template x-for="tab in [
+                        { key: 'all', label: 'All' },
+                        { key: 'punctuation', label: 'Punctuation' },
+                        { key: 'whitespace', label: 'Whitespace' },
+                        { key: 'residue', label: 'Residue & Length' },
+                        { key: 'consistency', label: 'Consistency' },
+                        { key: 'numbers', label: 'Numbers' }
+                    ]" :key="tab.key">
+                        <button type="button"
+                            class="translation-qa-dialog__filter-btn"
+                            :class="{ 'translation-qa-dialog__filter-btn--active': translationQa.activeRule === tab.key }"
+                            @click="translationQa.activeRule = tab.key">
+                            <span x-text="tab.label"></span>
+                            <span class="translation-qa-dialog__filter-count" x-text="getTranslationQaRuleCount(tab.key)"></span>
+                        </button>
+                    </template>
+                </div>
+
+                <div class="translation-qa-dialog__consistency"
+                    x-show="(translationQa.activeRule === 'all' || translationQa.activeRule === 'consistency') && translationQa.consistencyGroups.length > 0">
+                    <template x-for="group in translationQa.consistencyGroups" :key="group.groupKey">
+                        <article class="translation-qa-consistency-card">
+                            <header class="translation-qa-consistency-card__header">
+                                <span class="translation-qa-dialog__badge translation-qa-dialog__badge--consistency">Consistency</span>
+                                <span class="translation-qa-consistency-card__source" x-text="group.sourceText"></span>
+                            </header>
+                            <ul class="translation-qa-consistency-card__variants">
+                                <template x-for="(variant, vIdx) in group.variants" :key="group.groupKey + '::' + vIdx">
+                                    <li class="translation-qa-consistency-card__variant">
+                                        <button type="button"
+                                            class="translation-qa-consistency-card__use-btn"
+                                            :class="{ 'translation-qa-consistency-card__use-btn--selected': translationQa.draftByGroup[group.groupKey] === variant.text }"
+                                            @click="selectConsistencyVariant(group.groupKey, variant.text)">
+                                            <span x-text="variant.text"></span>
+                                            <span class="translation-qa-consistency-card__count" x-text="'(' + variant.uids.length + '×)'"></span>
+                                        </button>
+                                        <div class="translation-qa-consistency-card__uids">
+                                            <template x-for="uid in variant.uids" :key="uid">
+                                                <button type="button"
+                                                    class="translation-qa-consistency-card__uid"
+                                                    @click="focusTranslationQaIssue({ uid, muid: translationQa.targetMuid, offset: 0, length: 0 })"
+                                                    x-text="uid"></button>
+                                            </template>
+                                        </div>
+                                    </li>
+                                </template>
+                            </ul>
+                            <div class="translation-qa-consistency-card__actions">
+                                <input type="text"
+                                    class="translation-qa-consistency-card__input"
+                                    aria-label="Unified translation text"
+                                    :disabled="!canFixTranslationQaColumn()"
+                                    x-model="translationQa.draftByGroup[group.groupKey]">
+                                <button type="button"
+                                    class="translation-qa-consistency-card__apply-btn"
+                                    :disabled="!canFixTranslationQaColumn() || translationQa.fixingGroupKey === group.groupKey || countConsistencyDiffUids(group) === 0"
+                                    @click="applyConsistencyFix(group)"
+                                    x-text="translationQa.fixingGroupKey === group.groupKey
+                                        ? 'Saving...'
+                                        : (canFixTranslationQaColumn() ? 'Apply & Save (' + countConsistencyDiffUids(group) + ')' : (structureDraft ? 'Finish structure draft first' : 'Read-only column'))">
+                                </button>
+                            </div>
+                        </article>
+                    </template>
+                </div>
+
+                <ul class="html-validation-dialog__issues" x-show="getFilteredTranslationQaIssues().length > 0">
+                    <template x-for="issue in getFilteredTranslationQaIssues()" :key="issue.id">
+                        <li class="html-validation-dialog__issue"
+                            :class="'html-validation-dialog__issue--' + issue.severity">
+                            <button type="button"
+                                class="html-validation-dialog__issue-button translation-qa-dialog__issue-button"
+                                @click="focusTranslationQaIssue(issue)">
+                                <span class="html-validation-dialog__issue-uid" x-text="issue.uid"></span>
+                                <span class="translation-qa-dialog__badge"
+                                    :class="'translation-qa-dialog__badge--' + issue.rule"
+                                    x-text="issue.ruleLabel"></span>
+                                <span class="html-validation-dialog__issue-message" x-text="issue.message"></span>
+                            </button>
+                        </li>
+                    </template>
+                </ul>
+            </div>
+            <sl-button slot="footer" variant="default"
+                :disabled="!translationQa.targetMuid"
+                @click="runTranslationQa(translationQa.targetMuid)">Re-check</sl-button>
+            <sl-button slot="footer" variant="primary"
+                @click="document.querySelector('.dialog-translation-qa').hide()">Close</sl-button>
         </sl-dialog>
 
         <sc-bilara-translation-project-header></sc-bilara-translation-project-header>
@@ -570,6 +670,29 @@
                                         'bi-arrow-repeat': htmlValidation.status === 'checking',
                                         'bi-check-circle-fill': htmlValidation.status === 'valid',
                                         'bi-exclamation-triangle-fill': htmlValidation.status === 'invalid' || htmlValidation.status === 'error'
+                                    }" aria-hidden="true"></i>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="translation-grid__qa-button"
+                                    x-show="translation.muid && translation.muid.startsWith('translation-')"
+                                    x-cloak
+                                    draggable="false"
+                                    :class="'translation-grid__qa-button--' + getTranslationQaStatus(translation.muid)"
+                                    aria-label="Run translation QA linter"
+                                    :title="getTranslationQaStatus(translation.muid) === 'valid' ? 'Translation QA passed — check again' : 'Run translation QA check'"
+                                    @click.stop="runTranslationQa(translation.muid)"
+                                    @pointerdown.stop="$el.closest('.translation-grid__header-cell').draggable = false"
+                                    @pointerup.window="$el.closest('.translation-grid__header-cell').draggable = true"
+                                    @pointercancel.window="$el.closest('.translation-grid__header-cell').draggable = true"
+                                    @mousedown.stop
+                                    @dragstart.prevent.stop
+                                    @keydown.stop>
+                                    <i class="bi" :class="{
+                                        'bi-clipboard2-check': getTranslationQaStatus(translation.muid) === 'idle',
+                                        'bi-check-circle-fill': getTranslationQaStatus(translation.muid) === 'valid',
+                                        'bi-exclamation-circle-fill': getTranslationQaStatus(translation.muid) === 'warning',
+                                        'bi-exclamation-triangle-fill': getTranslationQaStatus(translation.muid) === 'error'
                                     }" aria-hidden="true"></i>
                                 </button>
                                 <span class="translation-grid__header-owner"
